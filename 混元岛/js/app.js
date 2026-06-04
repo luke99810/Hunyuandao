@@ -39,6 +39,14 @@ const App = {
                 document.documentElement.classList.add('dark');
             }
             
+            // 连接 WebSocket（如果后端可用）
+            AI.isBackendAvailable().then(available => {
+                if (available) {
+                    AI.connectWebSocket();
+                    console.log('[混元岛] WebSocket 连接已启动');
+                }
+            });
+            
             // 渲染侧边栏
             this.renderSidebar();
             console.log('[混元岛] 侧边栏渲染完成');

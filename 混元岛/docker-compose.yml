@@ -10,7 +10,27 @@ services:
     volumes:
       - ./server:/app
       - chroma_data:/app/chroma_data
+    depends_on:
+      - redis
     restart: unless-stopped
+    networks:
+      - hunyuandao
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+    networks:
+      - hunyuandao
+    command: redis-server --appendonly yes
 
 volumes:
   chroma_data:
+  redis_data:
+
+networks:
+  hunyuandao:
+    driver: bridge

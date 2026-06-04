@@ -8,11 +8,21 @@
  */
 
 const AGENT_API_BASE = 'http://localhost:8000/api/v1/agent';
+const WS_URL = 'ws://localhost:8000/ws/agent';
 
 const AI = {
     // ── 是否启用 Agent 后端（自动检测）──
     _backendAvailable: null,
     _checkTimeout: null,
+
+    // ── WebSocket 连接状态 ──
+    _ws: null,
+    _wsConnected: false,
+    _wsReconnectAttempts: 0,
+    _wsMaxReconnectAttempts: 5,
+    _wsReconnectDelay: 2000,
+    _wsPingInterval: null,
+    _wsPendingRequests: new Map(),
 
     async isBackendAvailable() {
         if (this._backendAvailable !== null) return this._backendAvailable;
@@ -25,6 +35,177 @@ const AI = {
             this._backendAvailable = false;
         }
         return this._backendAvailable;
+    },
+
+    // ══════════════════════════════════════
+    // WebSocket 连接管理
+    // ══════════════════════════════════════
+
+    /**
+     * 建立 WebSocket 连接
+     */
+    connectWebSocket() {
+        if (this._ws && this._ws.readyState === WebSocket.OPEN) {
+            return;
+        }
+
+        try {
+            this._ws = new WebSocket(WS_URL);
+
+            this._ws.onopen = () => {
+                console.log('[WebSocket] Connected to Agent server');
+                this._wsConnected = true;
+                this._wsReconnectAttempts = 0;
+                this._startPing();
+            };
+
+            this._ws.onclose = () => {
+                console.log('[WebSocket] Disconnected');
+                this._wsConnected = false;
+                this._stopPing();
+                this._attemptReconnect();
+            };
+
+            this._ws.onerror = (err) => {
+                console.warn('[WebSocket] Error:', err);
+            };
+
+            this._ws.onmessage = (event) => {
+                this._handleWsMessage(event.data);
+            };
+        } catch (err) {
+            console.warn('[WebSocket] Failed to connect:', err);
+            this._attemptReconnect();
+        }
+    },
+
+    /**
+     * 断开 WebSocket 连接
+     */
+    disconnectWebSocket() {
+        this._stopPing();
+        if (this._ws) {
+            this._ws.close();
+            this._ws = null;
+        }
+        this._wsConnected = false;
+    },
+
+    /**
+     * 发送 WebSocket 消息
+     */
+    _sendWsMessage(msg) {
+        return new Promise((resolve, reject) => {
+            if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
+                reject(new Error('WebSocket not connected'));
+                return;
+            }
+
+            const requestId = 'req_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+            msg.request_id = requestId;
+
+            // 设置超时
+            const timeout = setTimeout(() => {
+                this._wsPendingRequests.delete(requestId);
+                reject(new Error('Request timeout'));
+            }, 30000);
+
+            this._wsPendingRequests.set(requestId, { resolve, reject, timeout });
+            this._ws.send(JSON.stringify(msg));
+        });
+    },
+
+    /**
+     * 处理 WebSocket 消息
+     */
+    _handleWsMessage(data) {
+        try {
+            const msg = JSON.parse(data);
+
+            if (msg.type === 'pong') {
+                // 心跳响应
+                return;
+            }
+
+            if (msg.type === 'agent_response') {
+                const pending = this._wsPendingRequests.get(msg.request_id);
+                if (pending) {
+                    clearTimeout(pending.timeout);
+                    this._wsPendingRequests.delete(msg.request_id);
+                    pending.resolve(msg.data);
+                }
+            } else if (msg.type === 'error') {
+                console.warn('[WebSocket] Server error:', msg.error);
+                if (msg.request_id) {
+                    const pending = this._wsPendingRequests.get(msg.request_id);
+                    if (pending) {
+                        clearTimeout(pending.timeout);
+                        this._wsPendingRequests.delete(msg.request_id);
+                        pending.reject(new Error(msg.error));
+                    }
+                }
+            } else if (msg.type === 'event') {
+                // 处理服务端推送的事件
+                this._handleWsEvent(msg);
+            }
+        } catch (err) {
+            console.warn('[WebSocket] Failed to parse message:', err);
+        }
+    },
+
+    /**
+     * 处理 WebSocket 事件
+     */
+    _handleWsEvent(msg) {
+        console.log('[WebSocket] Event:', msg);
+        // 可以根据事件类型做相应处理
+        if (msg.agent === 'icebreaker' && msg.data) {
+            // 破冰官生成完成事件
+            if (msg.data.postId) {
+                // 更新对应作品的评论状态
+                console.log('[WebSocket] Icebreaker completed for post:', msg.data.postId);
+            }
+        }
+    },
+
+    /**
+     * 尝试重连
+     */
+    _attemptReconnect() {
+        if (this._wsReconnectAttempts >= this._wsMaxReconnectAttempts) {
+            console.warn('[WebSocket] Max reconnect attempts reached');
+            return;
+        }
+
+        this._wsReconnectAttempts++;
+        const delay = this._wsReconnectDelay * Math.pow(2, this._wsReconnectAttempts - 1);
+        console.log(`[WebSocket] Reconnecting in ${delay}ms (attempt ${this._wsReconnectAttempts})`);
+
+        setTimeout(() => {
+            this.connectWebSocket();
+        }, delay);
+    },
+
+    /**
+     * 启动心跳
+     */
+    _startPing() {
+        this._stopPing();
+        this._wsPingInterval = setInterval(() => {
+            if (this._ws && this._ws.readyState === WebSocket.OPEN) {
+                this._ws.send(JSON.stringify({ type: 'ping' }));
+            }
+        }, 30000);
+    },
+
+    /**
+     * 停止心跳
+     */
+    _stopPing() {
+        if (this._wsPingInterval) {
+            clearInterval(this._wsPingInterval);
+            this._wsPingInterval = null;
+        }
     },
 
     // ── Agent API 调用封装 ──
@@ -54,7 +235,30 @@ const AI = {
      * @returns {Promise<string>} 破冰评论文本
      */
     async generateIcebreaker(post) {
-        // 优先尝试 Agent API
+        // 1. 优先使用 WebSocket
+        if (this._wsConnected) {
+            try {
+                const result = await this._sendWsMessage({
+                    type: 'agent_call',
+                    agent: 'icebreaker',
+                    data: {
+                        content: post.content || '',
+                        tags: (post.tags || []).map(t => t.replace('#', '')),
+                        author_id: post.authorId || '',
+                        author_name: post.authorName || '',
+                        image_url: post.imageUrl || null,
+                        category: this._detectCategory(post.tags),
+                    }
+                });
+                if (result && result.success && result.comment) {
+                    return result.comment;
+                }
+            } catch (err) {
+                console.warn('[WebSocket] Icebreaker failed, trying HTTP:', err.message);
+            }
+        }
+
+        // 2. 回退到 HTTP API
         if (await this.isBackendAvailable()) {
             const result = await this.callAgent('/icebreak', {
                 content: post.content || '',
@@ -69,7 +273,7 @@ const AI = {
             }
         }
 
-        // 回退到本地规则引擎
+        // 3. 最终回退到本地规则引擎
         return this._localGenerateIcebreaker(post);
     },
 
